@@ -37,8 +37,8 @@ struct State {
     ec_loaded: bool,
     cpu_temp: Option<i64>,
     gpu_temp: Option<i64>,
-    cpu_fan: Option<i64>,
-    gpu_fan: Option<i64>,
+    /// Fan RPMs, already formatted (see sys::fans_text).
+    fans: String,
     battery: Option<Battery>,
     gfx_mode: Option<u32>,
     gfx_power: Option<u32>,
@@ -63,8 +63,7 @@ impl State {
             ec_loaded: sys::ec_loaded(),
             cpu_temp: ec_num("cpu/realtime_temperature"),
             gpu_temp: ec_num("gpu/realtime_temperature"),
-            cpu_fan: ec_num("cpu/realtime_fan_speed"),
-            gpu_fan: ec_num("gpu/realtime_fan_speed"),
+            fans: sys::fans_text(),
             battery: sys::battery_info(),
             gfx_power: gfx_mode.and(conn.and_then(|c| dbus::gfx_power(c).ok())),
             gfx_mode,
@@ -90,15 +89,8 @@ impl State {
 
     fn sensors_line(&self) -> Option<String> {
         let t = |v: Option<i64>| v.map_or("?".into(), |v| format!("{v}°C"));
-        let f = |v: Option<i64>| v.map_or("?".into(), |v| format!("{v}%"));
         self.ec_loaded.then(|| {
-            format!(
-                "CPU {}  ·  GPU {}  ·  Fans {} / {}",
-                t(self.cpu_temp),
-                t(self.gpu_temp),
-                f(self.cpu_fan),
-                f(self.gpu_fan)
-            )
+            format!("CPU {}  ·  GPU {}  ·  Fans {}", t(self.cpu_temp), t(self.gpu_temp), self.fans)
         })
     }
 

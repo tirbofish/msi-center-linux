@@ -66,12 +66,13 @@ fn status() {
         println!("  shift mode:  {}", ec("shift_mode"));
         println!("  fan mode:    {}", ec("fan_mode"));
         println!("  cooler boost {}", ec("cooler_boost"));
-        println!("  cpu:         {}°C, fan {}%", ec("cpu/realtime_temperature"), ec("cpu/realtime_fan_speed"));
-        println!("  gpu:         {}°C, fan {}%", ec("gpu/realtime_temperature"), ec("gpu/realtime_fan_speed"));
+        println!("  cpu:         {}°C", ec("cpu/realtime_temperature"));
+        println!("  gpu:         {}°C", ec("gpu/realtime_temperature"));
         println!("  EC firmware: {}", ec("fw_version"));
     } else {
         println!("  msi-ec isn't loaded (check: journalctl -k | grep msi_ec)");
     }
+    println!("  fans:        {}", sys::fans_text());
     if let Some(b) = sys::battery_info() {
         let w = b.watts.map_or(String::new(), |w| format!(", {w:+.1} W"));
         let limit = b.limit.map_or("? (needs msi-ec)".into(), |l| format!("{l}%"));

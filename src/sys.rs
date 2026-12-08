@@ -92,3 +92,23 @@ pub fn battery_info() -> Option<Battery> {
         status,
     })
 }
+
+/// Fan speeds in RPM, from msi-wmi-platform's hwmon. msi-ec's
+/// `realtime_fan_speed` is wrong on this laptop's EC firmware (2631EMS1).
+pub fn fan_rpms() -> Vec<i64> {
+    let Some(hwmon) = fs::read_dir("/sys/class/hwmon").ok().and_then(|d| {
+        d.flatten().map(|e| e.path()).find(|p| read(p.join("name")).as_deref() == Some("msi_wmi_platform"))
+    }) else {
+        return Vec::new();
+    };
+    // fan3/fan4 exist but are always 0 (no such fans on this model).
+    (1..=2).filter_map(|i| read_num(hwmon.join(format!("fan{i}_input")))).collect()
+}
+
+/// "2448 / 2474 RPM", or "?" when the fans can't be read.
+pub fn fans_text() -> String {
+    match fan_rpms().as_slice() {
+        [] => "?".into(),
+        f => f.iter().map(i64::to_string).collect::<Vec<_>>().join(" / ") + " RPM",
+    }
+}
