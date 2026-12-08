@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=MSI Center
+GenericName=Laptop performance, GPU and battery
+Comment=Tray icon for performance modes, GPU mode and battery charge limit
+Exec=msi-center tray
+Icon=battery-profile-performance
+Categories=System;Settings;
+Keywords=msi;fan;performance;gpu;battery;

@@ -1,0 +1,23 @@
+[package]
+name = "msi-center-linux"
+version = "0.1.0"
+edition = "2024"
+description = "Lightweight MSI Center replacement for Linux: performance modes, GPU mode, battery limit, in a tray icon"
+
+[[bin]]
+name = "msi-center"
+path = "src/main.rs"
+
+[dependencies]
+# StatusNotifierItem tray (what KDE Plasma's system tray speaks). async-io
+# instead of tokio keeps the binary and thread count small.
+ksni = { version = "0.3", default-features = false, features = ["async-io", "blocking"] }
+# System D-Bus: supergfxd (GPU mode) and power-profiles-daemon.
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
