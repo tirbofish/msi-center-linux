@@ -373,6 +373,17 @@ fn in_path(bin: &str) -> bool {
 }
 
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
+    // One tray only: hold a name on the session bus. A second `msi-center tray`
+    // (app menu, autostart, systemd) finds it taken and exits quietly.
+    let session = Connection::session()?;
+    if let Err(zbus::Error::NameTaken) = session.request_name_with_flags(
+        "org.msicenter.Tray",
+        zbus::fdo::RequestNameFlags::DoNotQueue.into(),
+    ) {
+        eprintln!("msi-center tray is already running");
+        return Ok(());
+    }
+
     let sys_bus = Connection::system().ok();
     let (tx, rx) = mpsc::channel();
     let handle = Tray { st: State::read(sys_bus.as_ref()), tx, scroll: 0 }
