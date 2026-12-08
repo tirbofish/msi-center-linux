@@ -26,7 +26,6 @@ enum Cmd {
     Charge(i64),
     Webcam(bool),
     Logout,
-    OpenMcc,
     Refresh,
 }
 
@@ -45,7 +44,6 @@ struct State {
     /// (action, mode): a GPU switch waiting for logout (0) or reboot (1).
     gfx_pending: Option<(u32, u32)>,
     webcam: Option<bool>,
-    has_mcc: bool,
     error: Option<String>,
 }
 
@@ -69,7 +67,6 @@ impl State {
             gfx_mode,
             gfx_pending,
             webcam: sys::read(sys::ec("webcam")).map(|s| s == "on"),
-            has_mcc: in_path("mcontrolcenter"),
             error: None,
         }
     }
@@ -321,9 +318,6 @@ impl ksni::Tray for Tray {
         }
 
         m.push(MenuItem::Separator);
-        if st.has_mcc {
-            m.push(action("Fan curves, keyboard… (MControlCenter)", "configure", |t| t.send(Cmd::OpenMcc)));
-        }
         m.push(action("Quit", "application-exit", |_| std::process::exit(0)));
         m
     }
@@ -359,17 +353,7 @@ fn execute(cmd: Cmd, st: &State, sys_bus: Option<&Connection>) -> Result<(), Str
                 .map(drop)
                 .map_err(|e| format!("couldn't open the logout dialog: {e}"))
         }
-        Cmd::OpenMcc => {
-            let mut child = std::process::Command::new("mcontrolcenter").spawn().map_err(|e| e.to_string())?;
-            std::thread::spawn(move || child.wait());
-            Ok(())
-        }
     }
-}
-
-fn in_path(bin: &str) -> bool {
-    std::env::var_os("PATH")
-        .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(bin).is_file()))
 }
 
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
