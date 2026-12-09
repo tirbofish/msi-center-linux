@@ -2,6 +2,7 @@
 //! power-profiles-daemon, runs AI mode, and lets the admin group change the
 //! few settings the tray writes directly.
 
+use std::ffi::CString;
 use std::fs;
 use std::io;
 use std::os::unix::fs::{PermissionsExt, chown};
@@ -10,8 +11,10 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use crate::mode::{self, APPLIED_FILE, MODE_FILE, Mode};
+use crate::rgb::{self, RGB_FILE, RgbController};
 use crate::{dbus, sys};
 
+const TICK_MS: i32 = 2000;
 const TICK: Duration = Duration::from_secs(2);
 /// AI mode stays on Extreme this long after the last sign of load.
 const AI_HOLD: Duration = Duration::from_secs(30);
@@ -40,6 +43,10 @@ pub fn run() -> io::Result<()> {
         .inspect_err(|e| eprintln!("msi-center: no system D-Bus ({e}), not setting power profiles"))
         .ok();
 
+    let rgb_ctrl = RgbController::spawn(rgb::wanted());
+    let state_dir = Path::new(MODE_FILE).parent().unwrap();
+    let watcher = DirWatcher::new(state_dir);
+
     let mut ai = Ai::new();
     let mut applied: Option<Mode> = None;
     let mut suspended_offset = suspended_time();
@@ -56,8 +63,11 @@ pub fn run() -> io::Result<()> {
                 fix_permissions(gid);
             }
             applied = None;
+            rgb_ctrl.reapply();
         }
         ec_was_loaded = ec_loaded;
+
+        rgb_ctrl.set(rgb::wanted());
 
         let target = match mode::wanted() {
             Mode::Ai => ai.pick(),
@@ -68,7 +78,12 @@ pub fn run() -> io::Result<()> {
             let _ = fs::write(APPLIED_FILE, target.name());
             applied = Some(target);
         }
-        sleep(TICK);
+
+        // Sleep until a config file changes (instant) or TICK_MS elapses.
+        match &watcher {
+            Some(w) => w.wait(TICK_MS),
+            None => sleep(TICK),
+        }
     }
 }
 
@@ -241,6 +256,10 @@ fn setup_files(gid: Option<u32>) -> io::Result<()> {
         fs::write(MODE_FILE, Mode::Balanced.name())?;
     }
     set_group(Path::new(MODE_FILE), gid, 0o664);
+    if !Path::new(RGB_FILE).exists() {
+        fs::write(RGB_FILE, "off")?;
+    }
+    set_group(Path::new(RGB_FILE), gid, 0o664);
     fs::create_dir_all(Path::new(APPLIED_FILE).parent().unwrap())?;
     fix_permissions(gid);
     Ok(())
@@ -253,5 +272,64 @@ fn fix_permissions(gid: Option<u32>) {
     }
     for p in paths.iter().filter(|p| p.exists()) {
         set_group(p, gid, 0o664);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// inotify directory watcher: wakes the daemon immediately when mode/rgb changes.
+
+#[repr(C)]
+struct PollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
+const IN_NONBLOCK: i32 = 0x0000_0800;
+const IN_CLOEXEC: i32 = 0x0008_0000;
+const IN_CLOSE_WRITE: u32 = 0x0000_0008;
+const IN_MOVED_TO: u32 = 0x0000_0080;
+const POLLIN: i16 = 0x0001;
+
+unsafe extern "C" {
+    fn inotify_init1(flags: i32) -> i32;
+    fn inotify_add_watch(fd: i32, pathname: *const i8, mask: u32) -> i32;
+    fn poll(fds: *mut PollFd, nfds: u64, timeout: i32) -> i32;
+    fn read(fd: i32, buf: *mut std::ffi::c_void, count: usize) -> isize;
+    fn close(fd: i32) -> i32;
+}
+
+struct DirWatcher {
+    fd: i32,
+}
+
+impl DirWatcher {
+    fn new(dir: &Path) -> Option<Self> {
+        let cpath = CString::new(dir.to_str()?).ok()?;
+        let fd = unsafe { inotify_init1(IN_NONBLOCK | IN_CLOEXEC) };
+        if fd < 0 {
+            return None;
+        }
+        let wd = unsafe { inotify_add_watch(fd, cpath.as_ptr(), IN_CLOSE_WRITE | IN_MOVED_TO) };
+        if wd < 0 {
+            unsafe { close(fd) };
+            return None;
+        }
+        Some(Self { fd })
+    }
+
+    fn wait(&self, timeout_ms: i32) {
+        let mut pfd = PollFd { fd: self.fd, events: POLLIN, revents: 0 };
+        let ready = unsafe { poll(&mut pfd, 1, timeout_ms) };
+        if ready > 0 {
+            let mut buf = [0u8; 512];
+            while unsafe { read(self.fd, buf.as_mut_ptr().cast(), buf.len()) } > 0 {}
+        }
+    }
+}
+
+impl Drop for DirWatcher {
+    fn drop(&mut self) {
+        unsafe { close(self.fd) };
     }
 }

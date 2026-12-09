@@ -3,6 +3,7 @@
 //! The tray thread (ksni) only sends commands over a channel; this thread
 //! does the I/O and pushes a fresh snapshot to the tray every few seconds.
 
+use std::process::Command;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::time::Duration;
 
@@ -13,6 +14,7 @@ use zbus::blocking::Connection;
 
 use crate::dbus::{self, GfxMode};
 use crate::mode::{self, Mode};
+use crate::rgb::{self, PRESET_COLORS, RgbMode};
 use crate::sys::{self, Battery};
 
 const REFRESH: Duration = Duration::from_secs(3);
@@ -24,7 +26,10 @@ enum Cmd {
     Step(i32),
     Gfx(GfxMode),
     Charge(i64),
+    Rgb(RgbMode),
+    Auto60Hz(bool),
     Webcam(bool),
+    FnSwap(bool),
     Logout,
     Refresh,
 }
@@ -43,12 +48,16 @@ struct State {
     gfx_power: Option<u32>,
     /// (action, mode): a GPU switch waiting for logout (0) or reboot (1).
     gfx_pending: Option<(u32, u32)>,
+    rgb_available: bool,
+    rgb: RgbMode,
+    auto_60hz: bool,
     webcam: Option<bool>,
+    fn_swapped: Option<bool>,
     error: Option<String>,
 }
 
 impl State {
-    fn read(conn: Option<&Connection>) -> State {
+    fn read(conn: Option<&Connection>, auto_60hz: bool) -> State {
         let ec_num = |a: &str| sys::read_num(sys::ec(a));
         let gfx_mode = conn.and_then(|c| dbus::gfx_mode(c).ok());
         let gfx_pending = conn.and_then(|c| {
@@ -66,7 +75,11 @@ impl State {
             gfx_power: gfx_mode.and(conn.and_then(|c| dbus::gfx_power(c).ok())),
             gfx_mode,
             gfx_pending,
+            rgb_available: rgb::available(),
+            rgb: rgb::wanted(),
+            auto_60hz,
             webcam: sys::read(sys::ec("webcam")).map(|s| s == "on"),
+            fn_swapped: sys::read(sys::ec("fn_key")).map(|s| s == "left"),
             error: None,
         }
     }
@@ -304,6 +317,78 @@ impl ksni::Tray for Tray {
             );
         }
 
+        // Keyboard RGB
+        if st.rgb_available {
+            let cur_color = st.rgb.color();
+            let mode_idx = match st.rgb {
+                RgbMode::Off => 0,
+                RgbMode::Ripple(_) => 1,
+                RgbMode::Static(_) => 2,
+                RgbMode::Breathe(_) => 3,
+            };
+            let color_idx = PRESET_COLORS
+                .iter()
+                .position(|&(_, c)| c == cur_color)
+                .unwrap_or(usize::MAX);
+            let cur_rgb = st.rgb;
+            let rgb_menu: Vec<MenuItem<Self>> = vec![
+                RadioGroup {
+                    selected: mode_idx,
+                    select: Box::new(move |t: &mut Tray, i| {
+                        let next = match i {
+                            0 => RgbMode::Off,
+                            1 => RgbMode::Ripple(cur_color),
+                            2 => RgbMode::Static(cur_color),
+                            _ => RgbMode::Breathe(cur_color),
+                        };
+                        t.send(Cmd::Rgb(next));
+                    }),
+                    options: vec![
+                        RadioItem { label: "Off".into(), ..Default::default() },
+                        RadioItem { label: "Ripple  —  key press wave".into(), ..Default::default() },
+                        RadioItem { label: "Static".into(), ..Default::default() },
+                        RadioItem { label: "Breathe".into(), ..Default::default() },
+                    ],
+                }
+                .into(),
+                MenuItem::Separator,
+                RadioGroup {
+                    selected: color_idx,
+                    select: Box::new(move |t: &mut Tray, i| {
+                        let c = PRESET_COLORS[i].1;
+                        t.send(Cmd::Rgb(cur_rgb.with_color(c)));
+                    }),
+                    options: PRESET_COLORS
+                        .iter()
+                        .map(|&(name, _)| RadioItem { label: name.into(), ..Default::default() })
+                        .collect(),
+                }
+                .into(),
+            ];
+            m.push(
+                SubMenu {
+                    label: format!("Keyboard RGB: {}", st.rgb.label()),
+                    icon_name: "input-keyboard".into(),
+                    submenu: rgb_menu,
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
+
+        // Display Power Saver: auto 60 Hz on battery, max Hz on AC
+        let auto60 = st.auto_60hz;
+        m.push(
+            CheckmarkItem {
+                label: "Auto 60 Hz on battery".into(),
+                icon_name: "video-display".into(),
+                checked: auto60,
+                activate: Box::new(move |t: &mut Tray| t.send(Cmd::Auto60Hz(!auto60))),
+                ..Default::default()
+            }
+            .into(),
+        );
+
         if let Some(on) = st.webcam {
             m.push(
                 CheckmarkItem {
@@ -317,13 +402,26 @@ impl ksni::Tray for Tray {
             );
         }
 
+        if let Some(swapped) = st.fn_swapped {
+            m.push(
+                CheckmarkItem {
+                    label: "Swap Fn / Win keys".into(),
+                    icon_name: "preferences-desktop-keyboard".into(),
+                    checked: swapped,
+                    activate: Box::new(move |t: &mut Tray| t.send(Cmd::FnSwap(!swapped))),
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
+
         m.push(MenuItem::Separator);
         m.push(action("Quit", "application-exit", |_| std::process::exit(0)));
         m
     }
 }
 
-fn execute(cmd: Cmd, st: &State, sys_bus: Option<&Connection>) -> Result<(), String> {
+fn execute(cmd: Cmd, st: &State, sys_bus: Option<&Connection>, auto_60hz: &mut bool) -> Result<(), String> {
     let no_daemon = |e: std::io::Error| {
         format!("can't set the mode ({e}): is msi-center's daemon running and are you in its group?")
     };
@@ -345,8 +443,21 @@ fn execute(cmd: Cmd, st: &State, sys_bus: Option<&Connection>) -> Result<(), Str
             sys::write(b.join("charge_control_end_threshold"), &v.to_string())
                 .map_err(|e| format!("can't set the charge limit: {e}"))
         }
+        Cmd::Rgb(m) => rgb::set_wanted(m).map_err(no_daemon),
+        Cmd::Auto60Hz(on) => {
+            *auto_60hz = on;
+            save_auto_60hz(on);
+            if on {
+                apply_refresh_rate(sys::on_ac());
+            } else {
+                apply_refresh_rate(true);
+            }
+            Ok(())
+        }
         Cmd::Webcam(on) => sys::write(sys::ec("webcam"), if on { "on" } else { "off" })
             .map_err(|e| format!("can't switch the webcam: {e}")),
+        Cmd::FnSwap(swapped) => sys::write(sys::ec("fn_key"), if swapped { "left" } else { "right" })
+            .map_err(|e| format!("can't swap Fn/Win: {e}")),
         Cmd::Logout => {
             let c = Connection::session().map_err(|e| e.to_string())?;
             c.call_method(Some("org.kde.LogoutPrompt"), "/LogoutPrompt", Some("org.kde.LogoutPrompt"), "promptLogout", &())
@@ -354,6 +465,98 @@ fn execute(cmd: Cmd, st: &State, sys_bus: Option<&Connection>) -> Result<(), Str
                 .map_err(|e| format!("couldn't open the logout dialog: {e}"))
         }
     }
+}
+
+fn auto_60hz_path() -> Option<std::path::PathBuf> {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config")))?;
+    Some(base.join("msi-center-auto60hz"))
+}
+
+fn load_auto_60hz() -> bool {
+    auto_60hz_path()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .map(|s| s.trim() != "0")
+        .unwrap_or(true)
+}
+
+fn save_auto_60hz(on: bool) {
+    if let Some(p) = auto_60hz_path() {
+        let _ = std::fs::write(p, if on { "1" } else { "0" });
+    }
+}
+
+/// Switch the internal panel (`eDP-1`) to ~60 Hz on battery and max Hz on AC.
+fn apply_refresh_rate(on_ac: bool) {
+    let Ok(out) = Command::new("kscreen-doctor").arg("-o").output() else { return };
+    let text = String::from_utf8_lossy(&out.stdout);
+    // Strip ANSI escape codes from kscreen-doctor output.
+    let clean = strip_ansi(&text);
+    let mut in_edp = false;
+    let mut modes_line = None;
+    for line in clean.lines() {
+        if line.starts_with("Output:") {
+            in_edp = line.contains("eDP-1");
+        } else if in_edp && line.trim_start().starts_with("Modes:") {
+            modes_line = Some(line.trim_start().trim_start_matches("Modes:").trim().to_owned());
+            break;
+        }
+    }
+    let Some(modes_line) = modes_line else { return };
+    // Parse tokens like "1:2560x1600@240.00*!" and "8:2560x1600@59.99"
+    let mut preferred_res: Option<String> = None;
+    let mut parsed: Vec<(String, String, f32, bool)> = Vec::new();
+    for tok in modes_line.split_whitespace() {
+        let Some((id, rest)) = tok.split_once(':') else { continue };
+        let is_current = rest.contains('*');
+        let is_preferred = rest.contains('!');
+        let clean_rest = rest.trim_end_matches(|c| c == '*' || c == '!');
+        let Some((res, hz_str)) = clean_rest.split_once('@') else { continue };
+        let Ok(hz) = hz_str.parse::<f32>() else { continue };
+        if is_preferred && preferred_res.is_none() {
+            preferred_res = Some(res.to_owned());
+        }
+        parsed.push((id.to_owned(), res.to_owned(), hz, is_current));
+    }
+    let Some(native_res) = preferred_res.or_else(|| parsed.first().map(|m| m.1.clone())) else { return };
+    let target = if on_ac {
+        parsed
+            .iter()
+            .filter(|m| m.1 == native_res)
+            .max_by(|a, b| a.2.total_cmp(&b.2))
+    } else {
+        parsed
+            .iter()
+            .filter(|m| m.1 == native_res && m.2 <= 65.0)
+            .max_by(|a, b| a.2.total_cmp(&b.2))
+    };
+    if let Some((id, _, _, is_current)) = target {
+        if !*is_current {
+            let _ = Command::new("kscreen-doctor")
+                .arg(format!("output.eDP-1.mode.{id}"))
+                .status();
+        }
+    }
+}
+
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if chars.next() == Some('[') {
+                for c2 in chars.by_ref() {
+                    if c2.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -369,8 +572,14 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let sys_bus = Connection::system().ok();
+    let mut auto_60hz = load_auto_60hz();
+    let mut last_ac = sys::on_ac();
+    if auto_60hz {
+        apply_refresh_rate(last_ac);
+    }
+
     let (tx, rx) = mpsc::channel();
-    let handle = Tray { st: State::read(sys_bus.as_ref()), tx, scroll: 0 }
+    let handle = Tray { st: State::read(sys_bus.as_ref(), auto_60hz), tx, scroll: 0 }
         // Started with the session: wait for Plasma's tray instead of failing.
         .assume_sni_available(true)
         .spawn()?;
@@ -380,15 +589,22 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     loop {
         match rx.recv_timeout(wait) {
             Ok(cmd) => {
-                let st = State::read(sys_bus.as_ref());
-                error = execute(cmd, &st, sys_bus.as_ref()).err();
-                // The daemon applies modes within ~2 s: look again soon after.
-                wait = Duration::from_millis(2500);
+                let st = State::read(sys_bus.as_ref(), auto_60hz);
+                error = execute(cmd, &st, sys_bus.as_ref(), &mut auto_60hz).err();
+                // Daemon watches via inotify and applies immediately.
+                wait = Duration::from_millis(300);
             }
             Err(RecvTimeoutError::Timeout) => wait = REFRESH,
             Err(RecvTimeoutError::Disconnected) => return Ok(()),
         }
-        let mut st = State::read(sys_bus.as_ref());
+        let ac = sys::on_ac();
+        if ac != last_ac {
+            last_ac = ac;
+            if auto_60hz {
+                apply_refresh_rate(ac);
+            }
+        }
+        let mut st = State::read(sys_bus.as_ref(), auto_60hz);
         st.error = error.clone();
         if handle.update(|t| t.st = st).is_none() {
             return Ok(()); // tray service stopped

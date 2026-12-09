@@ -1,20 +1,23 @@
 //! msi-center: a lightweight MSI Center for Linux.
 //!
-//!   msi-center                 status
-//!   msi-center <mode>          eco | balanced | extreme | apex | ai
-//!   msi-center charge <pct>    battery charge limit
-//!   msi-center tray            tray icon (run as the user)
-//!   msi-center daemon          applies modes, runs AI mode (run as root)
+//!   msi-center                               status
+//!   msi-center <mode>                        eco | balanced | extreme | apex | ai
+//!   msi-center charge <pct>                  battery charge limit
+//!   msi-center rgb <off|static|breathe|ripple> [RRGGBB]
+//!   msi-center tray                          tray icon (run as the user)
+//!   msi-center daemon                        applies modes, runs AI & RGB (run as root)
 
 mod daemon;
 mod dbus;
 mod mode;
+mod rgb;
 mod sys;
 mod tray;
 
 use mode::Mode;
+use rgb::RgbMode;
 
-const USAGE: &str = "usage: msi-center [eco|balanced|extreme|apex|ai | charge <percent> | tray | daemon]";
+const USAGE: &str = "usage: msi-center [eco|balanced|extreme|apex|ai | charge <percent> | rgb <off|static|breathe|ripple> [RRGGBB] | tray | daemon]";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -27,6 +30,7 @@ fn main() {
         ["tray"] => tray::run(),
         ["daemon"] => daemon::run().map_err(Into::into),
         ["charge", pct] => charge(pct),
+        ["rgb", rest @ ..] => set_rgb(rest),
         [m] if Mode::parse(m).is_some() => mode::set_wanted(Mode::parse(m).unwrap())
             .map(|_| println!("mode: {m}"))
             .map_err(|e| format!("can't write {}: {e} (is the daemon running, are you in its group?)", mode::MODE_FILE).into()),
@@ -40,6 +44,21 @@ fn main() {
         eprintln!("msi-center: {e}");
         std::process::exit(1);
     }
+}
+
+fn set_rgb(args: &[&str]) -> Result<(), Box<dyn std::error::Error>> {
+    if args.is_empty() {
+        println!("rgb: {}", rgb::wanted().to_file_string());
+        return Ok(());
+    }
+    let joined = args.join(" ");
+    let mode = RgbMode::parse(&joined)
+        .ok_or("usage: msi-center rgb <off|static|breathe|ripple> [RRGGBB]")?;
+    rgb::set_wanted(mode).map_err(|e| {
+        format!("can't write {}: {e} (is the daemon running, are you in its group?)", rgb::RGB_FILE)
+    })?;
+    println!("rgb: {}", mode.to_file_string());
+    Ok(())
 }
 
 fn charge(pct: &str) -> Result<(), Box<dyn std::error::Error>> {
@@ -77,6 +96,9 @@ fn status() {
         let w = b.watts.map_or(String::new(), |w| format!(", {w:+.1} W"));
         let limit = b.limit.map_or("? (needs msi-ec)".into(), |l| format!("{l}%"));
         println!("battery:       {}% {}{w}, charge limit {limit}", b.percent, b.status.to_lowercase());
+    }
+    if rgb::available() {
+        println!("keyboard rgb:  {}", rgb::wanted().to_file_string());
     }
     if let Ok(c) = zbus::blocking::Connection::system() {
         println!("power profile: {}", opt(dbus::power_profile(&c).ok()));

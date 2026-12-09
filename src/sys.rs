@@ -79,7 +79,13 @@ pub fn battery_info() -> Option<Battery> {
     let b = battery()?;
     let status = read(b.join("status")).unwrap_or_default();
     let micro_w = read_num(b.join("power_now")).or_else(|| {
-        Some(read_num(b.join("current_now"))? * read_num(b.join("voltage_now"))? / 1_000_000)
+        let mut current = read_num(b.join("current_now"))?.abs();
+        // Work around MSI EC signed 16-bit discharge current underflow
+        // (e.g. -64762000 uA -> 65536 - 64762 = 774 mA).
+        if current > 30_000_000 && current <= 65_536_000 {
+            current = 65_536_000 - current;
+        }
+        Some(current * read_num(b.join("voltage_now"))? / 1_000_000)
     });
     let sign = match status.as_str() {
         "Discharging" => -1.0,
@@ -87,7 +93,7 @@ pub fn battery_info() -> Option<Battery> {
     };
     Some(Battery {
         percent: read_num(b.join("capacity"))?,
-        watts: micro_w.filter(|&w| w != 0).map(|w| sign * w as f64 / 1e6),
+        watts: micro_w.map(i64::abs).filter(|&w| w != 0).map(|w| sign * w as f64 / 1e6),
         limit: read_num(b.join("charge_control_end_threshold")),
         status,
     })
