@@ -88,11 +88,25 @@ pub fn run() -> io::Result<()> {
 }
 
 fn apply(m: Mode, conn: Option<&zbus::blocking::Connection>) {
-    let (shift, fan, boost, profile) = match m {
-        Mode::Eco => ("eco", "silent", "off", "power-saver"),
-        Mode::Balanced | Mode::Ai => ("comfort", "auto", "off", "balanced"),
-        Mode::Extreme => ("turbo", "auto", "off", "performance"),
-        Mode::Apex => ("turbo", "auto", "on", "performance"),
+    // 7-point fan curves (EC 0x72..0x78 CPU, 0x8A..0x90 GPU) for <60, 60, 65, 70, 76, 80, 85°C.
+    // Point 0 is the immediate baseline below 60°C so switching modes gives instant fan response.
+    let (shift, fan, boost, profile, curves) = match m {
+        Mode::Eco => ("eco", "silent", "off", "power-saver", None),
+        Mode::Balanced | Mode::Ai => (
+            "comfort",
+            "advanced",
+            "off",
+            "balanced",
+            Some(("25 40 50 60 70 80 95", "25 45 55 65 75 85 95")),
+        ),
+        Mode::Extreme => (
+            "turbo",
+            "advanced",
+            "off",
+            "performance",
+            Some(("50 60 70 80 90 95 100", "50 65 75 85 90 95 100")),
+        ),
+        Mode::Apex => ("turbo", "auto", "on", "performance", None),
     };
     if sys::ec_loaded() {
         let set = |attr: &str, value: &str| {
@@ -108,6 +122,12 @@ fn apply(m: Mode, conn: Option<&zbus::blocking::Connection>) {
         if sys::ec_accepts("available_shift_modes", shift) {
             set("shift_mode", shift);
         }
+        let has_curves = sys::ec("cpu/fan_curve").exists() && sys::ec("gpu/fan_curve").exists();
+        if let (true, Some((cpu_curve, gpu_curve))) = (has_curves, curves) {
+            set("cpu/fan_curve", cpu_curve);
+            set("gpu/fan_curve", gpu_curve);
+        }
+        let fan = if fan == "advanced" && !has_curves { "auto" } else { fan };
         if sys::ec_accepts("available_fan_modes", fan) {
             set("fan_mode", fan);
         }

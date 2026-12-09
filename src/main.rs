@@ -17,7 +17,7 @@ mod tray;
 use mode::Mode;
 use rgb::RgbMode;
 
-const USAGE: &str = "usage: msi-center [eco|balanced|extreme|apex|ai | charge <percent> | rgb <off|static|breathe|ripple> [RRGGBB] | tray | daemon]";
+const USAGE: &str = "usage: msi-center [eco|balanced|extreme|apex|ai | charge <percent> | rgb <off|rainbow|static|breathe|ripple> [RRGGBB] | tray | daemon]";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -53,7 +53,7 @@ fn set_rgb(args: &[&str]) -> Result<(), Box<dyn std::error::Error>> {
     }
     let joined = args.join(" ");
     let mode = RgbMode::parse(&joined)
-        .ok_or("usage: msi-center rgb <off|static|breathe|ripple> [RRGGBB]")?;
+        .ok_or("usage: msi-center rgb <off|rainbow|static|breathe|ripple> [RRGGBB]")?;
     rgb::set_wanted(mode).map_err(|e| {
         format!("can't write {}: {e} (is the daemon running, are you in its group?)", rgb::RGB_FILE)
     })?;

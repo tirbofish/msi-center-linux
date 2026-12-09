@@ -17,16 +17,17 @@ pub const RGB_FILE: &str = "/var/lib/msi-center/rgb";
 const HIDIOCSFEATURE_64: u64 = 0xC040_4806;
 
 const ALL_ZONES: [u8; 4] = [0xFF, 0xFF, 0xFF, 0xFF];
-const ZONES: [[u8; 4]; 4] = [
-    [0xFF, 0x00, 0x00, 0x00],
-    [0x00, 0xFF, 0x00, 0x00],
-    [0x00, 0x00, 0xFF, 0x00],
-    [0x00, 0x00, 0x00, 0xFF],
-];
 
-const RIPPLE_DURATION: f32 = 0.70;
-const RIPPLE_SPEED: f32 = 5.5; // zones per second
-const RIPPLE_WIDTH: f32 = 0.80;
+/// 2D grid of bitmask zones across M0..M3 (4 rows x 8 cols = 32 addressable bits).
+/// Each bit `i` has `(x, y)` coordinates in keyboard space (x: 0..7, y: 0..3) so
+/// key presses radiate outward in a circular water-ripple pattern.
+const GRID_ROWS: usize = 4;
+const GRID_COLS: usize = 8;
+const GRID_ZONES: usize = GRID_ROWS * GRID_COLS;
+
+const RIPPLE_DURATION: f32 = 0.85;
+const RIPPLE_SPEED: f32 = 7.5; // grid units per second
+const RIPPLE_WIDTH: f32 = 0.95;
 
 pub const PRESET_COLORS: [(&str, [u8; 3]); 6] = [
     ("Cyan", [0x00, 0xC8, 0xFF]),
@@ -40,6 +41,7 @@ pub const PRESET_COLORS: [(&str, [u8; 3]); 6] = [
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RgbMode {
     Off,
+    Rainbow,
     Static([u8; 3]),
     Breathe([u8; 3]),
     Ripple([u8; 3]),
@@ -54,14 +56,14 @@ impl Default for RgbMode {
 impl RgbMode {
     pub fn color(self) -> [u8; 3] {
         match self {
-            RgbMode::Off => PRESET_COLORS[0].1,
+            RgbMode::Off | RgbMode::Rainbow => PRESET_COLORS[0].1,
             RgbMode::Static(c) | RgbMode::Breathe(c) | RgbMode::Ripple(c) => c,
         }
     }
 
     pub fn with_color(self, c: [u8; 3]) -> RgbMode {
         match self {
-            RgbMode::Off | RgbMode::Static(_) => RgbMode::Static(c),
+            RgbMode::Off | RgbMode::Rainbow | RgbMode::Static(_) => RgbMode::Static(c),
             RgbMode::Breathe(_) => RgbMode::Breathe(c),
             RgbMode::Ripple(_) => RgbMode::Ripple(c),
         }
@@ -70,6 +72,7 @@ impl RgbMode {
     pub fn to_file_string(self) -> String {
         match self {
             RgbMode::Off => "off".into(),
+            RgbMode::Rainbow => "rainbow".into(),
             RgbMode::Static([r, g, b]) => format!("static {r:02x}{g:02x}{b:02x}"),
             RgbMode::Breathe([r, g, b]) => format!("breathe {r:02x}{g:02x}{b:02x}"),
             RgbMode::Ripple([r, g, b]) => format!("ripple {r:02x}{g:02x}{b:02x}"),
@@ -82,6 +85,7 @@ impl RgbMode {
         let color = parts.next().and_then(parse_hex).unwrap_or(PRESET_COLORS[0].1);
         match kind.as_str() {
             "off" => Some(RgbMode::Off),
+            "rainbow" | "wave" => Some(RgbMode::Rainbow),
             "static" | "steady" => Some(RgbMode::Static(color)),
             "breathe" | "breath" => Some(RgbMode::Breathe(color)),
             "ripple" => Some(RgbMode::Ripple(color)),
@@ -92,6 +96,7 @@ impl RgbMode {
     pub fn label(self) -> &'static str {
         match self {
             RgbMode::Off => "Off",
+            RgbMode::Rainbow => "Rainbow Wave",
             RgbMode::Static(_) => "Static",
             RgbMode::Breathe(_) => "Breathe",
             RgbMode::Ripple(_) => "Ripple",
@@ -227,6 +232,34 @@ impl HidDevice {
         self.send_feature(&mut pkt)
     }
 
+    fn set_rainbow(&self) -> io::Result<()> {
+        self.select_zone(ALL_ZONES)?;
+        let mut pkt = [0u8; 64];
+        pkt[0] = 0x02;
+        pkt[1] = 0x02;
+        pkt[2] = 0x03; // hardware color wave
+        let speed: u16 = 400; // 4.00s smooth rainbow cycle
+        pkt[3] = (speed & 0xFF) as u8;
+        pkt[4] = (speed >> 8) as u8;
+        pkt[7] = 0x0F;
+        pkt[8] = 0x01;
+        pkt[9] = 0x01; // left-to-right wave
+        let stops: &[[u8; 4]] = &[
+            [0x00, 0xFF, 0x00, 0x00], // Red
+            [0x11, 0xFF, 0x80, 0x00], // Orange
+            [0x22, 0xFF, 0xFF, 0x00], // Yellow
+            [0x33, 0x00, 0xFF, 0x00], // Green
+            [0x44, 0x00, 0xFF, 0xFF], // Cyan
+            [0x55, 0x00, 0x00, 0xFF], // Blue
+            [0x64, 0xFF, 0x00, 0xFF], // Magenta
+        ];
+        for (i, stop) in stops.iter().enumerate() {
+            let off = 10 + i * 4;
+            pkt[off..off + 4].copy_from_slice(stop);
+        }
+        self.send_feature(&mut pkt)
+    }
+
     fn set_breathe(&self, [r, g, b]: [u8; 3]) -> io::Result<()> {
         self.select_zone(ALL_ZONES)?;
         let mut pkt = [0u8; 64];
@@ -317,6 +350,7 @@ fn run_worker(shared: Arc<(Mutex<RgbMode>, Condvar)>, wake_rx: RawFd) {
                 if let Ok(hid) = HidDevice::open() {
                     let res = match other {
                         RgbMode::Off => hid.set_off(),
+                        RgbMode::Rainbow => hid.set_rainbow(),
                         RgbMode::Static(c) => hid.set_static(ALL_ZONES, c),
                         RgbMode::Breathe(c) => hid.set_breathe(c),
                         RgbMode::Ripple(_) => Ok(()),
@@ -334,8 +368,21 @@ fn run_worker(shared: Arc<(Mutex<RgbMode>, Condvar)>, wake_rx: RawFd) {
 }
 
 struct RippleWave {
-    origin: f32,
+    x: f32,
+    y: f32,
     start: Instant,
+}
+
+fn zone_mask(idx: usize) -> [u8; 4] {
+    let mut m = [0u8; 4];
+    m[idx / 8] = 1u8 << (idx % 8);
+    m
+}
+
+fn zone_xy(idx: usize) -> (f32, f32) {
+    let row = idx / GRID_COLS;
+    let col = idx % GRID_COLS;
+    (col as f32, row as f32)
 }
 
 fn run_ripple_loop(shared: &Arc<(Mutex<RgbMode>, Condvar)>, wake_rx: RawFd, base_color: [u8; 3]) {
@@ -360,7 +407,7 @@ fn run_ripple_loop(shared: &Arc<(Mutex<RgbMode>, Condvar)>, wake_rx: RawFd, base
 
     // Start dark so idle keyboard draws zero LED power until you type.
     let _ = hid.set_static(ALL_ZONES, [0, 0, 0]);
-    let mut last_zones = [[0u8; 3]; 4];
+    let mut last_zones = [[0u8; 3]; GRID_ZONES];
     let mut waves: Vec<RippleWave> = Vec::new();
     let kbd_fd = kbd.as_raw_fd();
 
@@ -383,7 +430,7 @@ fn run_ripple_loop(shared: &Arc<(Mutex<RgbMode>, Condvar)>, wake_rx: RawFd, base
             }
         }
 
-        // Drain any pending key press events (only keycode -> zone index, never logged).
+        // Drain any pending key press events (only keycode -> 2D keyboard coords, never logged).
         if ready > 0 && (fds[0].revents & POLLIN) != 0 {
             let mut ev = InputEvent::default();
             let size = std::mem::size_of::<InputEvent>();
@@ -393,11 +440,11 @@ fn run_ripple_loop(shared: &Arc<(Mutex<RgbMode>, Condvar)>, wake_rx: RawFd, base
                     break;
                 }
                 if ev.type_ == EV_KEY && ev.value == 1 {
-                    let zone = keycode_to_zone(ev.code) as f32;
+                    let (x, y) = keycode_to_xy(ev.code);
                     if waves.len() >= 8 {
                         waves.remove(0);
                     }
-                    waves.push(RippleWave { origin: zone, start: Instant::now() });
+                    waves.push(RippleWave { x, y, start: Instant::now() });
                 }
             }
         }
@@ -406,14 +453,18 @@ fn run_ripple_loop(shared: &Arc<(Mutex<RgbMode>, Condvar)>, wake_rx: RawFd, base
         let now = Instant::now();
         waves.retain(|w| now.duration_since(w.start) < Duration::from_secs_f32(RIPPLE_DURATION));
 
-        // Compute zone colors and push only changed zones.
-        for (z, mask) in ZONES.iter().enumerate() {
+        // Compute 2D circular water-ripple ring intensity for each zone, updating only changed ones.
+        for z in 0..GRID_ZONES {
+            let (zx, zy) = zone_xy(z);
             let mut intensity: f32 = 0.0;
             for w in &waves {
                 let age = now.duration_since(w.start).as_secs_f32();
                 let radius = age * RIPPLE_SPEED;
-                let dist = ((z as f32 - w.origin).abs() - radius).abs();
-                let ring = (-(dist / RIPPLE_WIDTH).powi(2)).exp();
+                let dx = zx - w.x;
+                let dy = (zy - w.y) * 1.4; // match physical aspect ratio of keyboard rows vs cols
+                let dist_from_center = (dx * dx + dy * dy).sqrt();
+                let ring_dist = (dist_from_center - radius).abs();
+                let ring = (-(ring_dist / RIPPLE_WIDTH).powi(2)).exp();
                 let fade = (1.0 - age / RIPPLE_DURATION).clamp(0.0, 1.0);
                 intensity = (intensity + ring * fade).min(1.0);
             }
@@ -423,7 +474,7 @@ fn run_ripple_loop(shared: &Arc<(Mutex<RgbMode>, Condvar)>, wake_rx: RawFd, base
                 (base_color[2] as f32 * intensity) as u8,
             ];
             if c != last_zones[z] {
-                let _ = hid.set_static(*mask, c);
+                let _ = hid.set_static(zone_mask(z), c);
                 last_zones[z] = c;
             }
         }
@@ -458,16 +509,74 @@ fn find_keyboard_event() -> Option<PathBuf> {
     fallback
 }
 
-/// Map Linux evdev keycode to horizontal keyboard zone 0 (left) .. 3 (right).
-fn keycode_to_zone(code: u16) -> usize {
+/// Map Linux evdev keycode to 2D keyboard coordinates (x: 0.0..7.0, y: 0.0..3.0).
+fn keycode_to_xy(code: u16) -> (f32, f32) {
     match code {
-        // Zone 0: Left (Esc, 1-4, Tab, Q-E, Caps, A-D, LShift, Z-C, LCtrl, Meta, LAlt, F1-F3)
-        1 | 2..=5 | 15..=18 | 29 | 30..=32 | 41 | 42 | 44..=46 | 56 | 58 | 59..=61 | 125 => 0,
-        // Zone 1: Mid-Left (5-7, R-Y, F-H, V-N, Space, F4-F7)
-        6..=8 | 19..=21 | 33..=35 | 47..=49 | 57 | 62..=65 => 1,
-        // Zone 2: Mid-Right (8-0, -, =, U-P, [, ], J-L, ;, ', M, ,, ., /, RAlt, RCtrl, F8-F11)
-        9..=13 | 22..=27 | 36..=40 | 50..=53 | 66..=68 | 87 | 97 | 100 | 126 | 127 => 2,
-        // Zone 3: Right (Backspace, \, Enter, RShift, F12, Nav, Arrows, Numpad)
-        _ => 3,
+        // Row 0: Esc, Function row, Number row
+        1 | 41 => (0.0, 0.0),
+        2 | 59 => (0.5, 0.0),
+        3 | 60 => (1.0, 0.0),
+        4 | 61 => (1.5, 0.0),
+        5 | 62 => (2.0, 0.0),
+        6 | 63 => (2.5, 0.0),
+        7 | 64 => (3.0, 0.0),
+        8 | 65 => (3.5, 0.0),
+        9 | 66 => (4.0, 0.0),
+        10 | 67 => (4.5, 0.0),
+        11 | 68 => (5.0, 0.0),
+        12 | 87 => (5.5, 0.0),
+        13 | 88 => (6.0, 0.0),
+        14 => (6.5, 0.0), // Backspace
+
+        // Row 1: Tab, QWERTYUIOP, [], \
+        15 => (0.2, 1.0),
+        16 => (0.8, 1.0),
+        17 => (1.3, 1.0),
+        18 => (1.8, 1.0),
+        19 => (2.3, 1.0),
+        20 => (2.8, 1.0),
+        21 => (3.3, 1.0),
+        22 => (3.8, 1.0),
+        23 => (4.3, 1.0),
+        24 => (4.8, 1.0),
+        25 => (5.3, 1.0),
+        26 => (5.8, 1.0),
+        27 => (6.2, 1.0),
+        43 => (6.6, 1.0),
+
+        // Row 2: Caps, ASDFGHJKL, ;, ', Enter
+        58 => (0.2, 2.0),
+        30 => (0.9, 2.0),
+        31 => (1.4, 2.0),
+        32 => (1.9, 2.0),
+        33 => (2.4, 2.0),
+        34 => (2.9, 2.0),
+        35 => (3.4, 2.0),
+        36 => (3.9, 2.0),
+        37 => (4.4, 2.0),
+        38 => (4.9, 2.0),
+        39 => (5.4, 2.0),
+        40 => (5.9, 2.0),
+        28 => (6.5, 2.0), // Enter
+
+        // Row 3: Shift, ZXCVBNM, Space, Modifiers, Arrows
+        42 | 29 => (0.3, 3.0),
+        125 | 56 => (1.0, 3.0),
+        44 => (1.2, 3.0),
+        45 => (1.7, 3.0),
+        46 => (2.2, 3.0),
+        47 => (2.7, 3.0),
+        48 => (3.2, 3.0),
+        57 => (3.2, 3.0), // Space
+        49 => (3.7, 3.0),
+        50 => (4.2, 3.0),
+        51 => (4.7, 3.0),
+        52 => (5.2, 3.0),
+        53 => (5.7, 3.0),
+        54 | 100 | 97 => (6.2, 3.0),
+        // Right side / Arrows / Numpad
+        103 => (6.6, 2.5), // Up
+        105 | 108 | 106 => (6.6, 3.0), // Left/Down/Right
+        _ => (7.0, 1.5),   // Numpad / Nav
     }
 }

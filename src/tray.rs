@@ -322,29 +322,37 @@ impl ksni::Tray for Tray {
             let cur_color = st.rgb.color();
             let mode_idx = match st.rgb {
                 RgbMode::Off => 0,
-                RgbMode::Ripple(_) => 1,
-                RgbMode::Static(_) => 2,
-                RgbMode::Breathe(_) => 3,
+                RgbMode::Rainbow => 1,
+                RgbMode::Ripple(_) => 2,
+                RgbMode::Static(_) => 3,
+                RgbMode::Breathe(_) => 4,
             };
             let color_idx = PRESET_COLORS
                 .iter()
                 .position(|&(_, c)| c == cur_color)
                 .unwrap_or(usize::MAX);
             let cur_rgb = st.rgb;
+            let custom_label = if color_idx == usize::MAX {
+                format!("Custom color… (#{:02x}{:02x}{:02x})", cur_color[0], cur_color[1], cur_color[2])
+            } else {
+                "Custom color…".into()
+            };
             let rgb_menu: Vec<MenuItem<Self>> = vec![
                 RadioGroup {
                     selected: mode_idx,
                     select: Box::new(move |t: &mut Tray, i| {
                         let next = match i {
                             0 => RgbMode::Off,
-                            1 => RgbMode::Ripple(cur_color),
-                            2 => RgbMode::Static(cur_color),
+                            1 => RgbMode::Rainbow,
+                            2 => RgbMode::Ripple(cur_color),
+                            3 => RgbMode::Static(cur_color),
                             _ => RgbMode::Breathe(cur_color),
                         };
                         t.send(Cmd::Rgb(next));
                     }),
                     options: vec![
                         RadioItem { label: "Off".into(), ..Default::default() },
+                        RadioItem { label: "Rainbow Wave  —  default".into(), ..Default::default() },
                         RadioItem { label: "Ripple  —  key press wave".into(), ..Default::default() },
                         RadioItem { label: "Static".into(), ..Default::default() },
                         RadioItem { label: "Breathe".into(), ..Default::default() },
@@ -364,6 +372,23 @@ impl ksni::Tray for Tray {
                         .collect(),
                 }
                 .into(),
+                action(custom_label, "color-management", move |t| {
+                    let tx = t.tx.clone();
+                    std::thread::spawn(move || {
+                        let def = format!("#{:02x}{:02x}{:02x}", cur_color[0], cur_color[1], cur_color[2]);
+                        if let Ok(out) = Command::new("kdialog")
+                            .args(["--getcolor", "--default", &def, "--title", "MSI Center — Keyboard RGB"])
+                            .output()
+                        {
+                            if out.status.success() {
+                                let s = String::from_utf8_lossy(&out.stdout);
+                                if let Some(c) = rgb::parse_hex(&s) {
+                                    let _ = tx.send(Cmd::Rgb(cur_rgb.with_color(c)));
+                                }
+                            }
+                        }
+                    });
+                }),
             ];
             m.push(
                 SubMenu {
